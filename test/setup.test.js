@@ -95,3 +95,83 @@ test('joinServerHistory combines a server repo created with a README', async () 
   assert.ok(fs.existsSync(path.join(f, 'README.md')));
   assert.ok((await ops.push(f)).ok);
 });
+
+// A server repo with a few commits on main and one on a feature branch, to connect downloaded copies to.
+function zipServer(name) {
+  const srv = sb.server(name);
+  const w = sb.clone(srv, `${name}-work`);
+  sb.write(w, '.gitignore', 'node_modules/\n');
+  sb.write(w, 'a.txt', 'one\n');
+  sb.sh(w, 'add', '-A'); sb.sh(w, 'commit', '-qm', 'First');
+  sb.write(w, 'b.txt', 'two\n');
+  sb.sh(w, 'add', '-A'); sb.sh(w, 'commit', '-qm', 'Second');
+  const second = sb.sh(w, 'rev-parse', 'HEAD').trim();
+  sb.write(w, 'a.txt', 'one, changed\n');
+  sb.sh(w, 'add', '-A'); sb.sh(w, 'commit', '-qm', 'Third');
+  sb.sh(w, 'push', '-q', 'origin', 'HEAD:main');
+  sb.sh(w, 'checkout', '-qb', 'feature/x', second);
+  sb.write(w, 'c.txt', 'feature\n');
+  sb.sh(w, 'add', '-A'); sb.sh(w, 'commit', '-qm', 'Feature');
+  sb.sh(w, 'push', '-q', 'origin', 'feature/x');
+  return { srv, second };
+}
+
+// What a .zip download of a commit unpacks to: its files, no .git.
+function unzip(srv, rev, name) {
+  const f = folder(name);
+  for (const file of sb.sh(srv, 'ls-tree', '-r', '--name-only', rev).trim().split('\n')) sb.write(f, file, sb.sh(srv, 'show', `${rev}:${file}`));
+  return f;
+}
+
+test('connectFolder links an older download to the commit it came from, without touching its files', async () => {
+  const { srv, second } = zipServer('zip');
+  const f = unzip(srv, second, 'zip-old');
+  sb.write(f, 'node_modules/x.js', 'installed since');
+  const r = await ops.connectFolder(f, srv);
+  assert.equal(r.branch, 'main');
+  assert.equal(r.exact, true);
+  assert.equal(r.commit, second);
+  assert.equal(r.subject, 'Second');
+  assert.equal(r.behind, 1);
+  const st = await ops.status(f);
+  assert.equal(st.upstream, 'origin/main');
+  assert.equal(st.behind, 1);
+  assert.equal(st.untracked.length + st.unstaged.length + st.staged.length, 0, 'no changes');
+  assert.equal(fs.readFileSync(path.join(f, 'a.txt'), 'utf8'), 'one\n', 'files untouched');
+  await ops.pull(f);
+  assert.equal(fs.readFileSync(path.join(f, 'a.txt'), 'utf8').replace(/\r/g, ''), 'one, changed\n');
+});
+
+test('connectFolder finds the closest commit for an edited copy, and copies of other branches', async () => {
+  const { srv } = zipServer('zip2');
+  const edited = unzip(srv, 'main', 'zip-edited');
+  sb.write(edited, 'b.txt', 'my edit\n');
+  const r = await ops.connectFolder(edited, srv);
+  assert.equal(r.exact, false);
+  assert.equal(r.behind, 0);
+  assert.equal(r.differs, 1);
+  const st = await ops.status(edited);
+  assert.deepEqual(st.unstaged.map((x) => x.path), ['b.txt'], 'only the real edit shows as a change');
+
+  const feat = unzip(srv, 'feature/x', 'zip-feature');
+  const f = await ops.connectFolder(feat, srv);
+  assert.equal(f.branch, 'feature/x');
+  assert.equal(f.exact, true);
+  assert.equal((await ops.status(feat)).upstream, 'origin/feature/x');
+});
+
+test('connectFolder fills an empty folder, and leaves the folder as it was when it fails', async () => {
+  const { srv } = zipServer('zip3');
+  const empty = folder('zip-empty');
+  const r = await ops.connectFolder(empty, srv);
+  assert.equal(r.empty, true);
+  assert.equal(fs.readFileSync(path.join(empty, 'a.txt'), 'utf8').replace(/\r/g, ''), 'one, changed\n');
+
+  const f = folder('zip-bad');
+  sb.write(f, 'a.txt', 'x');
+  await assert.rejects(ops.connectFolder(f, path.join(sb.root, 'nope.git')));
+  assert.equal(fs.existsSync(path.join(f, '.git')), false);
+  await assert.rejects(ops.connectFolder(f, sb.server('zip-blank')), (e) => e.code === 'EMPTY_REMOTE');
+  assert.equal(fs.existsSync(path.join(f, '.git')), false);
+  assert.equal(fs.readFileSync(path.join(f, 'a.txt'), 'utf8'), 'x');
+});

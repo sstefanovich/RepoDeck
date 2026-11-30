@@ -256,6 +256,7 @@ function paletteCommands() {
     { label: 'Open repo folder…', hint: 'add', run: () => addRepo(state.view.ws) },
     { label: 'Clone a repo…', hint: 'add', run: () => cloneRepo() },
     { label: 'New repo from a folder…', hint: 'add', run: () => newRepo(state.view.ws) },
+    { label: 'Connect a downloaded folder to its repo…', hint: 'add', run: () => connectFolder(state.view.ws) },
     { label: 'New workspace…', hint: 'add', run: () => newWorkspace() },
     ...(aiOn() ? [{ label: 'Ask Claude', hint: 'Ctrl+J', run: () => toggleClaude(true) }] : []),
     { label: 'Settings', hint: '', run: () => openSettings() },
