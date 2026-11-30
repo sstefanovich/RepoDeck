@@ -23,7 +23,15 @@ function ensureWorkspace(wsId) {
 
 async function addRepoPath(wsId, folder) {
   const info = await gitRaw('resolveRepo', folder);
-  if (!info.isRepo) return setupNewRepo(wsId, folder, { notRepo: true });
+  if (!info.isRepo) {
+    const c = await choose("This folder isn't a git repo yet", `<p><code>${esc(folder)}</code></p>`, [
+      { id: 'connect', label: 'Connect it to a repo on a server', desc: 'For a copy you downloaded (as a .zip, say) or copied from somewhere. Your files stay as they are: RepoDeck links them to the repo, and anything you changed shows up as changes.' },
+      { id: 'new', label: 'Set up a new repo', desc: 'Start a brand-new repo from these files, and optionally put it on GitHub or Azure DevOps.' },
+    ]);
+    if (c === 'connect') return connectFolder(wsId, folder);
+    if (c === 'new') return setupNewRepo(wsId, folder, { notRepo: true });
+    return null;
+  }
   if (!samePath(info.path, folder)) toast(`Using the repo's top folder: ${info.path}`, 'info');
   return attachRepo(wsId, info.path);
 }
@@ -260,6 +268,69 @@ async function publishNewRepo(repo) {
   }
 }
 
+// ---------- connect a plain folder (a downloaded copy) to its repo on the server ----------
+// A toast with a spinner, git's progress for `key`, and Cancel. -> the element, to remove when done.
+function progressToast(title, key, text) {
+  const box = document.createElement('div');
+  box.className = 'toast info progress-toast';
+  box.setAttribute('role', 'status');
+  box.innerHTML = `<span class="spinner"></span><div><b>${esc(title)}</b><div class="small muted" data-progress-for="${esc(key)}">${esc(text)}</div></div><button class="btn small" data-action="cancel-progress" data-key="${esc(key)}">Cancel</button>`;
+  $('#toast-root').appendChild(box);
+  return box;
+}
+
+// Returns { w, path, opened: true } once connected, or null.
+async function connectFolder(wsId, folder) {
+  if (!folder) {
+    folder = await api.pickFolder('Choose the folder with your downloaded copy of the repo');
+    if (!folder) return null;
+    const info = await gitRaw('resolveRepo', folder);
+    if (info.isRepo) { toast('That folder is already a repo, so it was opened as it is.', 'info'); await addRepos(wsId, [info.path]); return null; }
+  }
+  let info;
+  try { info = await gitRaw('newRepoInfo', folder); } catch (e) { showError("Couldn't open the folder", e); return null; }
+  if (info.risky) {
+    await modal({ title: "Let's pick a smaller folder", body: `<p><code>${esc(folder)}</code> is a whole drive or your user folder, not a copy of one repo. Choose the folder that holds the repo's files.</p>` });
+    return null;
+  }
+  const ws = state.config.workspaces;
+  const r = await modal({
+    title: 'Connect to a repo on a server',
+    body: `<p class="intro">Folder: <code>${esc(folder)}</code> <span class="muted small">(${info.items ? `${info.items} item${info.items === 1 ? '' : 's'} in it` : 'empty'})</span></p>
+      <label class="field"><span>Repo URL</span><input name="url" placeholder="https://github.com/owner/project.git" spellcheck="false"></label>
+      <p class="hint">The URL you'd clone from: on GitHub it's under <b>Code</b>, in Azure DevOps under <b>Clone</b>.</p>
+      ${ws.length > 1 ? `<label class="field"><span>Add to workspace</span><select name="ws">${ws.map((w) => `<option value="${w.id}" ${(wsId || state.view.ws) === w.id ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}</select></label>` : ''}
+      <p class="hint">Nothing in the folder is changed. RepoDeck downloads the repo's history, works out which commit your files came from, and puts you on that branch. If you edited anything, those edits show as changes, ready to commit.</p>`,
+    buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Connect', kind: 'primary' }],
+    init: (el) => {
+      const url = el.querySelector('[name=url]');
+      const ok = el.querySelector('[data-close=ok]');
+      ok.disabled = true;
+      url.addEventListener('input', () => { ok.disabled = !url.value.trim(); });
+    },
+  });
+  if (r.id !== 'ok' || !r.values.url.trim()) return null;
+  const url = r.values.url.trim();
+  const box = progressToast('Connecting…', folder, 'Downloading the history from the server');
+  let res;
+  try { res = await git('connectFolder', folder, url); }
+  catch (e) {
+    if (e.code === CANCELLED) toast('Cancelled. The folder is as it was.', 'info');
+    else showError("Couldn't connect the folder", e, { url });
+    return null;
+  } finally { box.remove(); }
+  const added = await attachRepo(r.values.ws || wsId, folder);
+  renderSidebar();
+  openRepo(folder, added.w.id);
+  const when = `“${res.subject}” (${res.short}, ${timeAgo(res.time)})`;
+  const getLatest = res.behind ? { label: 'Get latest', fn: () => doPull(folder) } : null;
+  const behind = res.behind ? ` The server has ${res.behind} newer commit${res.behind === 1 ? '' : 's'}: click Get latest to catch up.` : '';
+  if (res.empty) toast(`Connected, and the repo's files were downloaded into the folder (${res.branch}).`, 'ok');
+  else if (res.exact) toast(`Connected to ${res.branch}. Your files match ${res.behind ? when : 'the latest commit'}.${behind}`, 'ok', getLatest);
+  else toast(`Connected to ${res.branch}. Your files are closest to ${when}; the ${res.differs} file${res.differs === 1 ? '' : 's'} that differ show as changes.${behind}`, 'ok', getLatest);
+  return { ...added, opened: true };
+}
+
 async function addRepo(wsId) {
   const folder = await api.pickFolder('Choose the folder of a repo you already have');
   if (folder) await addRepos(wsId, [folder]);
@@ -308,11 +379,7 @@ async function cloneRepo() {
   if (r.id !== 'ok' || !r.values.url) return;
   parent = r.values.parent || parent;
   if (!parent) { toast('Pick a folder to clone into.', 'warn'); return; }
-  const box = document.createElement('div');
-  box.className = 'toast info progress-toast';
-  box.setAttribute('role', 'status');
-  box.innerHTML = `<span class="spinner"></span><div><b>Cloning…</b><div class="small muted" id="clone-progress">Connecting to the server</div></div><button class="btn small" data-action="cancel-clone">Cancel</button>`;
-  $('#toast-root').appendChild(box);
+  const box = progressToast('Cloning…', 'clone', 'Connecting to the server');
   try {
     const dest = await git('clone', r.values.url, parent);
     box.remove();

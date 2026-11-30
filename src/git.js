@@ -292,6 +292,46 @@ const ops = {
     return { path: folder, branch: b };
   },
 
+  // Links a plain folder (say, an unzipped download of a repo) to that repo on the server without touching
+  // its files: git init, fetch, then point a branch at the server commit the files match, so only real
+  // differences show as changes (and an older download shows as "behind"). If anything fails, the folder
+  // is left as it was. An empty folder gets the files, like a clone.
+  async connectFolder(folder, url) {
+    const u = (url || '').trim();
+    if (!u) throw new GitError('Paste the URL of the repo on the server.', 'NO_URL');
+    const gitDir = path.join(folder, '.git');
+    if (fs.existsSync(gitDir)) throw new GitError('This folder already has a .git folder, so it is a repo already.', 'EXISTS');
+    const empty = fs.readdirSync(folder).length === 0;
+    await must(folder, ['init']);
+    try {
+      await must(folder, ['remote', 'add', 'origin', u]);
+      await must(folder, ['fetch', '--progress', 'origin'], { progressKey: folder });
+      const heads = (await must(folder, ['for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin'], { quiet: true })).stdout
+        .split(/\r?\n/).filter((b) => b && b !== 'origin/HEAD' && b !== 'origin').map((b) => b.replace(/^origin\//, ''));
+      if (!heads.length) throw new GitError("The repo on the server is empty, so there's nothing to connect to. Use “Set up a new repo” instead, and send your files to it.", 'EMPTY_REMOTE');
+      await run(folder, ['remote', 'set-head', 'origin', '--auto'], { quiet: true });
+      const def = (await ops.defaultBranch(folder)) || ['main', 'master'].find((b) => heads.includes(b)) || heads[0];
+      const m = empty ? null : await matchFolder(folder, gitDir, def, heads);
+      const branch = m?.branch || def;
+      const commit = m?.commit || (await must(folder, ['rev-parse', `origin/${branch}`], { quiet: true })).stdout.trim();
+      await must(folder, ['update-ref', `refs/heads/${branch}`, commit]);
+      await must(folder, ['symbolic-ref', 'HEAD', `refs/heads/${branch}`]);
+      // --mixed only sets git's record of the files; --hard (an empty folder) writes them out.
+      await must(folder, ['reset', '-q', empty ? '--hard' : '--mixed']);
+      await must(folder, ['branch', `--set-upstream-to=origin/${branch}`, branch]);
+      const [info, behind] = await Promise.all([
+        run(folder, ['log', '-1', '--format=%h%x1f%s%x1f%ct', commit], { quiet: true }),
+        run(folder, ['rev-list', '--count', `${commit}..origin/${branch}`], { quiet: true }),
+      ]);
+      const [short, subject, time] = info.stdout.trim().split('\x1f');
+      return { branch, commit, short, subject, time: Number(time), exact: empty || !!m?.exact, differs: m?.differs || 0, behind: Number(behind.stdout.trim()) || 0, empty };
+    } catch (e) {
+      dirCache.delete(folder);
+      fs.rmSync(gitDir, { recursive: true, force: true });
+      throw e;
+    }
+  },
+
   // For a new repo whose server copy was created with a README/licence: bring those commits in
   // (the two histories share no commits, hence --allow-unrelated-histories) so it can be sent.
   async joinServerHistory(repo) {
@@ -1356,6 +1396,41 @@ async function firstRemote(repo) {
   const remotes = (await run(repo, ['remote'], { quiet: true })).stdout.split(/\r?\n/).filter(Boolean);
   if (!remotes.length) throw new GitError('This repo has no server (remote) configured.', 'NO_REMOTE');
   return remotes.includes('origin') ? 'origin' : remotes[0];
+}
+
+// Which server commit a folder of files came from: an exact match on any branch (the default branch
+// first), else the recent commit on the default branch (or another branch's tip) with the fewest
+// differing files. -> { commit, branch, exact, differs } or null if the files can't be read.
+async function matchFolder(folder, gitDir, def, heads) {
+  // Snapshot the folder as git would commit it (respecting its .gitignore), in a throwaway index.
+  const extraEnv = { GIT_INDEX_FILE: path.join(gitDir, 'repodeck-connect-index') };
+  let tree;
+  try {
+    await must(folder, ['add', '-A'], { quiet: true, extraEnv });
+    tree = (await must(folder, ['write-tree'], { quiet: true, extraEnv })).stdout.trim();
+  } catch { return null; }
+  finally { fs.rmSync(extraEnv.GIT_INDEX_FILE, { force: true }); }
+
+  const refs = [`origin/${def}`, ...heads.filter((b) => b !== def).map((b) => `origin/${b}`)];
+  const all = (await must(folder, ['log', '--format=%H %T', ...refs], { quiet: true })).stdout.split(/\r?\n/);
+  const exact = all.find((l) => l.endsWith(` ${tree}`))?.split(' ')[0];
+  if (exact) {
+    const on = (await must(folder, ['for-each-ref', '--contains', exact, '--format=%(refname:short)', 'refs/remotes/origin'], { quiet: true })).stdout
+      .split(/\r?\n/).map((b) => b.replace(/^origin\//, '')).filter((b) => heads.includes(b));
+    return { commit: exact, branch: on.includes(def) ? def : on[0] || def, exact: true, differs: 0 };
+  }
+  const recent = (await must(folder, ['log', '-n', '40', '--format=%H', `origin/${def}`], { quiet: true })).stdout.split(/\r?\n/).filter(Boolean).map((c) => ({ commit: c, branch: def }));
+  for (const b of heads.filter((x) => x !== def).slice(0, 20)) {
+    recent.push({ commit: (await must(folder, ['rev-parse', `origin/${b}`], { quiet: true })).stdout.trim(), branch: b });
+  }
+  let best = null;
+  for (const c of recent) {
+    const r = await run(folder, ['diff', '--name-only', '--no-renames', tree, c.commit], { quiet: true });
+    if (!r.ok) continue;
+    const differs = r.stdout.split(/\r?\n/).filter(Boolean).length;
+    if (!best || differs < best.differs) best = { ...c, exact: false, differs };
+  }
+  return best;
 }
 
 // One patch per partly-ticked file, made from a fresh diff so it matches the files on disk.

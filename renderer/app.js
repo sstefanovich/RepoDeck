@@ -160,7 +160,7 @@ const actions = {
   'open-pr': (t) => openPullRequest(t.dataset.repo || currentRepo()),
   'add-remote': (t) => addRemoteFlow(t.dataset.repo || currentRepo()),
   'cancel-op': async (t) => { await gitRaw('cancel', t.dataset.repo); toast('Cancelling…', 'info'); },
-  'cancel-clone': () => gitRaw('cancel', 'clone'),
+  'cancel-progress': (t) => gitRaw('cancel', t.dataset.key),
   tidy: (t) => tidyBranches([t.dataset.repo || currentRepo()]),
   'ws-tidy': () => tidyBranches(currentWs().repos.filter((p) => !state.status[p]?.error && !state.status[p]?.missing)),
   'toggle-discarded': () => { state.discardOpen = !state.discardOpen; renderShelfTab(); },
@@ -464,7 +464,10 @@ async function init() {
   api.onProgress((p) => {
     if (p.done) { delete state.progress[p.key]; return; }
     state.progress[p.key] = p;
-    if (p.key === 'clone') { const el = $('#clone-progress'); if (el) el.textContent = `${p.text}${p.percent != null ? ` ${p.percent}%` : ''}`; return; }
+    // Clone and connect show progress in a toast (see progressToast).
+    const el = [...document.querySelectorAll('[data-progress-for]')].find((x) => x.dataset.progressFor === p.key);
+    if (el) { el.textContent = `${p.text}${p.percent != null ? ` ${p.percent}%` : ''}`; return; }
+    if (p.key === 'clone') return;
     // Update just the busy labels, not the whole view.
     document.querySelectorAll('.busy').forEach((b) => b.remove());
     onStatusChanged([p.key]);
